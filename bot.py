@@ -27,7 +27,7 @@ chat_memory: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=12))
 user_photos: dict[int, bytes] = {}
 
 TEXT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash")
-IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image")
+IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image", "imagen-3.0-generate-002")
 
 
 async def ask_ai(prompt: str, photo: bytes | None = None) -> str:
@@ -57,6 +57,19 @@ async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> tuple[by
     last_err = ""
     for model in IMAGE_MODELS:
         try:
+            if model.startswith("imagen-"):
+                resp = await asyncio.to_thread(
+                    client.models.generate_images,
+                    model=model,
+                    prompt=prompt,
+                    config=genai_types.GenerateImagesConfig(number_of_images=1),
+                )
+                imgs = getattr(resp, "generated_images", None) or []
+                if imgs and getattr(getattr(imgs[0], "image", None), "image_bytes", None):
+                    return bytes(imgs[0].image.image_bytes), None
+                last_err = f"{model}: rasm qaytmadi"
+                continue
+
             resp = await asyncio.to_thread(
                 client.models.generate_content,
                 model=model,
@@ -72,7 +85,7 @@ async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> tuple[by
         except Exception as e:
             last_err = f"{model}: {e}"
             continue
-    return None, f"Rasm xatosi: {last_err[:220]}" if last_err else "Rasm yaratib bo'lmadi."
+    return None, f"Rasm xatosi: {last_err[:240]}" if last_err else "Rasm yaratib bo'lmadi."
 
 
 @dp.message(CommandStart())
@@ -80,7 +93,8 @@ async def start(m: types.Message):
     uid = m.from_user.id if m.from_user else 0
     chat_memory[uid].clear()
     await m.answer(
-        "Tayyor! Savol bering yoki rasm yuborib tagiga nima qilish kerakligini yozing."
+        "Tayyor! Savol yozing, rasm chizdirish uchun 'Rasm chiz: ...' deb yozing "
+        "yoki rasm yuborib tagiga nima qilish kerakligini yozing."
     )
 
 
@@ -112,6 +126,18 @@ async def text_handler(m: types.Message):
     uid = m.from_user.id if m.from_user else 0
     txt = (m.text or "").strip()
     if not txt:
+        return
+
+    low = txt.lower()
+    is_img_req = low.startswith(("/img ", "rasm chiz", "rasm yasab ber", "rasm yasa", "draw ", "generate image"))
+    if is_img_req:
+        await bot.send_chat_action(m.chat.id, "upload_photo")
+        out_img, err = await make_ai_photo(txt, None)
+        if out_img:
+            user_photos[uid] = out_img
+            await m.answer_photo(BufferedInputFile(out_img, filename="result.png"))
+            return
+        await m.answer(err or "Rasm yaratib bo'lmadi.")
         return
 
     await bot.send_chat_action(m.chat.id, "typing")
