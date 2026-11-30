@@ -11,7 +11,13 @@ from google.genai import types as genai_types
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
-MODEL_NAME = "gemini-3.8-flash"
+
+MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.8-flash-lite",
+    "gemini-3.7-flash",
+    "gemini-2.5-flash",
+]
 
 TASKS_FILE = "tasks.json"
 
@@ -112,22 +118,44 @@ def run_tool(name: str, args: dict) -> str:
     return "Noma'lum amal."
 
 
-async def generate_with_retry(contents, config, retries: int = 3):
+def _local_fallback_task_handler(text: str) -> str | None:
+    lower = text.lower()
+    if any(k in lower for k in ["vazifalarim", "qanday vazifa", "ro'yxat", "royxat", "vazifalarni ko'rsat", "vazifalarni korsat"]):
+        return run_tool("list_tasks", {})
+    if "qo'sh" in lower or "qosh" in lower:
+        cleaned = (
+            text.replace("vazifalarimga qo'sh", "")
+            .replace("vazifalarimga qosh", "")
+            .replace("vazifalarga qo'sh", "")
+            .replace("vazifalarga qosh", "")
+            .replace("qo'shib qo'y", "")
+            .replace("qoshib qoy", "")
+            .strip()
+        )
+        if cleaned:
+            return run_tool("add_task", {"task": cleaned})
+    return None
+
+
+async def generate_with_retry(contents, config):
     last_error = None
-    for attempt in range(retries):
-        try:
-            return client.models.generate_content(
-                model=MODEL_NAME,
-                contents=contents,
-                config=config,
-            )
-        except Exception as e:
-            last_error = e
-            err_str = str(e)
-            if "503" in err_str or "UNAVAILABLE" in err_str:
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
-            raise
+    for model_name in MODELS:
+        for attempt in range(2):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
+                    await asyncio.sleep(1.2 * (attempt + 1))
+                    continue
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    break
+                raise
     raise last_error
 
 
@@ -182,14 +210,17 @@ async def handle_message(message: types.Message):
                 + "\n".join(tool_results)
                 + "\nYuqoridagi natijaga asoslanib foydalanuvchiga qisqa va aniq javob ber."
             )
-            final_response = await generate_with_retry(
-                follow_up_prompt,
-                genai_types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.5,
-                ),
-            )
-            reply_text = (final_response.text or "\n".join(tool_results)).strip()
+            try:
+                final_response = await generate_with_retry(
+                    follow_up_prompt,
+                    genai_types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        temperature=0.5,
+                    ),
+                )
+                reply_text = (final_response.text or "\n".join(tool_results)).strip()
+            except Exception:
+                reply_text = "\n".join(tool_results)
         else:
             reply_text = (response.text or "Bajarildi.").strip()
 
@@ -198,7 +229,11 @@ async def handle_message(message: types.Message):
 
     except Exception as e:
         print(f"Xatolik: {e}")
-        await message.answer(f"Xatolik: {str(e)[:200]}")
+        local_res = _local_fallback_task_handler(user_text)
+        if local_res:
+            await message.answer(f"{local_res}\n(Server vaqtincha band bo'lsa ham vazifa saqlandi.)")
+            return
+        await message.answer("Serverda vaqtinchalik yuklama bor. 10–15 soniyadan keyin yana yozib ko'ring.")
 
 
 async def health_check(request):
