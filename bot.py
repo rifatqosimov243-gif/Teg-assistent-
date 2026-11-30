@@ -6,11 +6,13 @@ from collections import defaultdict, deque
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
 from aiogram.types import BufferedInputFile
+from aiohttp import web
 from google import genai
 from google.genai import types as genai_types
 
 BOT_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
 
 client = genai.Client(api_key=GEMINI_KEY)
 bot = Bot(token=BOT_TOKEN)
@@ -100,7 +102,16 @@ async def text_handler(m: types.Message):
     await m.answer(ans)
 
 
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", lambda req: web.Response(text="OK"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
+
 async def main():
+    await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
