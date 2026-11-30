@@ -18,16 +18,59 @@ SYSTEM_PROMPT = """
 Sen foydalanuvchining shaxsiy AI yordamchisi va kunlik ko'makchisisan.
 Qoidalar:
 - Qisqa, lo'nda, aniq va do'stona uslubda javob ber. Keraksiz uzun kirish so'zlaridan qoch.
-- Agar foydalanuvchi biror ishni eslatib qo'yishni, rejaga qo'shishni yoki vazifalar ro'yxatini ko'rishni/o'chirishni so'rasa, tegishli funksiyalardan (tools) foydalan.
+- Agar foydalanuvchi biror ishni vazifalarga qo'shishni, eslatib qo'yishni, ro'yxatni ko'rishni yoki bajarilganini o'chirishni so'rasa, tegishli tool'dan foydalan.
 - Kod, tarjima, g'oya yoki tahlil so'ralganda darhol tayyor va amaliy natija ber.
-- Asosiy til: O'zbek tili (so'ralsa rus yoki ingliz tilida ham bemalol ishla).
+- Asosiy til: O'zbek tili.
 """
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 
-chat_history = deque(maxlen=20)
+# Har bir foydalanuvchi xabarini qisqa kontekstda saqlaymiz
+chat_history = deque(maxlen=16)
+
+# Tool deklaratsiyalari
+AGENT_TOOLS = genai_types.Tool(
+    function_declarations=[
+        genai_types.FunctionDeclaration(
+            name="add_task",
+            description="Foydalanuvchining vazifalar ro'yxatiga yangi vazifa qo'shadi.",
+            parameters=genai_types.Schema(
+                type=genai_types.Type.OBJECT,
+                properties={
+                    "task": genai_types.Schema(
+                        type=genai_types.Type.STRING,
+                        description="Qo'shiladigan vazifa matni (masalan: Ertaga soat 9:00 da darsga borish)",
+                    )
+                },
+                required=["task"],
+            ),
+        ),
+        genai_types.FunctionDeclaration(
+            name="list_tasks",
+            description="Foydalanuvchining barcha saqlangan vazifalari ro'yxatini qaytaradi.",
+            parameters=genai_types.Schema(
+                type=genai_types.Type.OBJECT,
+                properties={},
+            ),
+        ),
+        genai_types.FunctionDeclaration(
+            name="complete_task",
+            description="Berilgan tartib raqamidagi vazifani bajarilgan deb belgilab ro'yxatdan o'chiradi.",
+            parameters=genai_types.Schema(
+                type=genai_types.Type.OBJECT,
+                properties={
+                    "task_number": genai_types.Schema(
+                        type=genai_types.Type.INTEGER,
+                        description="O'chiriladigan vazifaning 1 dan boshlanuvchi tartib raqami",
+                    )
+                },
+                required=["task_number"],
+            ),
+        ),
+    ]
+)
 
 
 def _load_tasks() -> list[str]:
@@ -42,30 +85,32 @@ def _save_tasks(tasks: list[str]):
         json.dump(tasks, f, ensure_ascii=False, indent=2)
 
 
-def add_task(task: str) -> str:
-    """Foydalanuvchining vazifalar (to-do) ro'yxatiga yangi vazifa qo'shadi."""
-    tasks = _load_tasks()
-    tasks.append(task)
-    _save_tasks(tasks)
-    return f"Vazifa qo'shildi: '{task}'. Jami vazifalar soni: {len(tasks)}."
-
-
-def list_tasks() -> str:
-    """Foydalanuvchining barcha saqlangan vazifalari ro'yxatini qaytaradi."""
-    tasks = _load_tasks()
-    if not tasks:
-        return "Hozircha saqlangan vazifalar yo'q."
-    return "\n".join(f"{i+1}. {t}" for i, t in enumerate(tasks))
-
-
-def complete_task(task_number: int) -> str:
-    """Berilgan tartib raqamidagi vazifani bajarilgan deb belgilab ro'yxatdan o'chiradi."""
-    tasks = _load_tasks()
-    if 1 <= task_number <= len(tasks):
-        removed = tasks.pop(task_number - 1)
+def run_tool(name: str, args: dict) -> str:
+    if name == "add_task":
+        task_text = str(args.get("task", "")).strip()
+        if not task_text:
+            return "Vazifa matni bo'sh bo'lmasligi kerak."
+        tasks = _load_tasks()
+        tasks.append(task_text)
         _save_tasks(tasks)
-        return f"Bajarildi va o'chirildi: '{removed}'."
-    return "Bunday raqamli vazifa topilmadi."
+        return f"Vazifa qo'shildi: '{task_text}'. Jami: {len(tasks)} ta."
+
+    if name == "list_tasks":
+        tasks = _load_tasks()
+        if not tasks:
+            return "Hozircha vazifalar ro'yxati bo'sh."
+        return "\n".join(f"{i + 1}. {t}" for i, t in enumerate(tasks))
+
+    if name == "complete_task":
+        num = int(args.get("task_number", 0))
+        tasks = _load_tasks()
+        if 1 <= num <= len(tasks):
+            removed = tasks.pop(num - 1)
+            _save_tasks(tasks)
+            return f"Bajarildi va o'chirildi: '{removed}'."
+        return "Bunday raqamli vazifa topilmadi."
+
+    return "Noma'lum amal."
 
 
 def is_authorized(user_id: int) -> bool:
@@ -79,7 +124,7 @@ async def start_handler(message: types.Message):
         return
     chat_history.clear()
     await message.answer(
-        "Tayyorman! Vazifa qo'shish, matn tahlili, tarjima, kod yoki kunlik reja — xohlagan narsani yozing."
+        "Tayyorman! Vazifa qo'shish, ro'yxatni ko'rish, tarjima, kod yoki reja — yozing."
     )
 
 
@@ -89,11 +134,17 @@ async def handle_message(message: types.Message):
         return
 
     if not message.text:
-        await message.answer("Hozircha matnli xabarlar bilan ishlayman.")
+        await message.answer("Hozircha faqat matnli xabarlarga javob beraman.")
         return
 
-    chat_history.append(
-        genai_types.Content(role="user", parts=[genai_types.Part.from_text(text=message.text)])
+    user_text = message.text.strip()
+    chat_history.append(f"Foydalanuvchi: {user_text}")
+    context_prompt = "\n".join(chat_history)
+
+    config = genai_types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        tools=[AGENT_TOOLS],
+        temperature=0.5,
     )
 
     try:
@@ -101,23 +152,41 @@ async def handle_message(message: types.Message):
 
         response = client.models.generate_content(
             model="gemini-2.5-flash",
-            contents=list(chat_history),
-            config=genai_types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                tools=[add_task, list_tasks, complete_task],
-                temperature=0.6,
-            ),
+            contents=context_prompt,
+            config=config,
         )
 
-        reply_text = response.text or "Bajarildi."
-        chat_history.append(
-            genai_types.Content(role="model", parts=[genai_types.Part.from_text(text=reply_text)])
-        )
+        # Agar model biror funksiyani (tool) chaqirishni so'rasa
+        calls = getattr(response, "function_calls", None) or []
+        if calls:
+            tool_results = []
+            for fc in calls:
+                res = run_tool(fc.name, dict(fc.args or {}))
+                tool_results.append(f"[{fc.name} natijasi]: {res}")
+
+            follow_up_prompt = (
+                f"{context_prompt}\n"
+                + "\n".join(tool_results)
+                + "\nYuqoridagi natijaga asoslanib foydalanuvchiga qisqa va aniq javob ber."
+            )
+            final_response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=follow_up_prompt,
+                config=genai_types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.5,
+                ),
+            )
+            reply_text = (final_response.text or "\n".join(tool_results)).strip()
+        else:
+            reply_text = (response.text or "Bajarildi.").strip()
+
+        chat_history.append(f"Yordamchi: {reply_text}")
         await message.answer(reply_text)
 
     except Exception as e:
         print(f"Xatolik: {e}")
-        await message.answer("Texnik xatolik yuz berdi, qayta urinib ko'ring.")
+        await message.answer(f"Xatolik: {str(e)[:200]}")
 
 
 async def health_check(request):
@@ -142,4 +211,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+        
   
