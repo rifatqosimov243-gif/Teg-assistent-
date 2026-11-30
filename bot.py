@@ -14,6 +14,11 @@ BOT_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
+if not BOT_TOKEN:
+    raise RuntimeError("TELEGRAM_TOKEN topilmadi! Render Environment bo'limiga kiriting.")
+if not GEMINI_KEY:
+    raise RuntimeError("GEMINI_API_KEY topilmadi! Render Environment bo'limiga kiriting.")
+
 client = genai.Client(api_key=GEMINI_KEY)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -21,32 +26,36 @@ dp = Dispatcher()
 chat_memory: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=12))
 user_photos: dict[int, bytes] = {}
 
+TEXT_MODELS = ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite")
+IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image")
+
 
 async def ask_ai(prompt: str, photo: bytes | None = None) -> str:
     contents = [genai_types.Part.from_bytes(data=photo, mime_type="image/jpeg"), prompt] if photo else prompt
     last_err = ""
-    for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+    for model in TEXT_MODELS:
         try:
             resp = await asyncio.to_thread(
                 client.models.generate_content,
                 model=model,
                 contents=contents,
                 config=genai_types.GenerateContentConfig(
-                    system_instruction="Sen foydali AI yordamchisan. O'zbek tilida aniq va qisqa javob ber.",
+                    system_instruction="Sen aqlli va foydali AI yordamchisisan. O'zbek tilida aniq va tabiiy javob ber.",
                 ),
             )
-            if resp.text:
-                return resp.text.strip()
+            txt = (getattr(resp, "text", None) or "").strip()
+            if txt:
+                return txt
         except Exception as e:
-            last_err = str(e)
+            last_err = f"{model}: {e}"
             continue
-    return f"Xato: {last_err[:200]}" if last_err else "Hozir javob berib bo'lmadi."
-    
+    return f"Xato: {last_err[:220]}" if last_err else "Hozir javob berib bo'lmadi."
 
 
-async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> bytes | None:
+async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> tuple[bytes | None, str | None]:
     contents = [genai_types.Part.from_bytes(data=src_photo, mime_type="image/jpeg"), prompt] if src_photo else prompt
-    for model in ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image"):
+    last_err = ""
+    for model in IMAGE_MODELS:
         try:
             resp = await asyncio.to_thread(
                 client.models.generate_content,
@@ -58,21 +67,26 @@ async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> bytes | 
                 for part in getattr(getattr(cand, "content", None), "parts", None) or []:
                     inline = getattr(part, "inline_data", None)
                     if inline and getattr(inline, "data", None):
-                        return bytes(inline.data)
-        except Exception:
+                        return bytes(inline.data), None
+            last_err = f"{model}: rasm qaytmadi"
+        except Exception as e:
+            last_err = f"{model}: {e}"
             continue
-    return None
+    return None, f"Rasm xatosi: {last_err[:220]}" if last_err else "Rasm yaratib bo'lmadi."
 
 
 @dp.message(CommandStart())
 async def start(m: types.Message):
-    chat_memory[m.from_user.id].clear()
-    await m.answer("Tayyor! Savol yozing yoki rasm yuborib tagiga nima qilish kerakligini yozing.")
+    uid = m.from_user.id if m.from_user else 0
+    chat_memory[uid].clear()
+    await m.answer(
+        "Tayyor! Savol bering yoki rasm yuborib tagiga nima qilish kerakligini yozing."
+    )
 
 
 @dp.message(F.photo)
 async def photo_handler(m: types.Message):
-    uid = m.from_user.id
+    uid = m.from_user.id if m.from_user else 0
     buf = io.BytesIO()
     await bot.download(m.photo[-1], destination=buf)
     raw = buf.getvalue()
@@ -80,29 +94,31 @@ async def photo_handler(m: types.Message):
 
     cap = (m.caption or "").strip()
     if not cap:
-        await m.answer("Rasm saqlandi. Tagiga izoh yozib yuboring.")
+        await m.answer("Rasm saqlandi. Endi tagiga izoh yozib yuboring.")
         return
 
     await bot.send_chat_action(m.chat.id, "upload_photo")
-    out_img = await make_ai_photo(cap, raw)
+    out_img, err = await make_ai_photo(cap, raw)
     if out_img:
         user_photos[uid] = out_img
         await m.answer_photo(BufferedInputFile(out_img, filename="result.png"))
     else:
         ans = await ask_ai(cap, raw)
-        await m.answer(ans)
+        await m.answer(ans if not ans.startswith("Xato:") else (err or ans))
 
 
 @dp.message(F.text)
 async def text_handler(m: types.Message):
-    uid = m.from_user.id
-    txt = m.text.strip()
-    await bot.send_chat_action(m.chat.id, "typing")
+    uid = m.from_user.id if m.from_user else 0
+    txt = (m.text or "").strip()
+    if not txt:
+        return
 
+    await bot.send_chat_action(m.chat.id, "typing")
     chat_memory[uid].append(f"User: {txt}")
     ans = await ask_ai("\n".join(chat_memory[uid]))
     chat_memory[uid].append(f"AI: {ans}")
-    await m.answer(ans)
+    await m.answer(ans[:4000])
 
 
 async def start_web_server():
