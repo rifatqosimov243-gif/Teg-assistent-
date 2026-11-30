@@ -112,6 +112,25 @@ def run_tool(name: str, args: dict) -> str:
     return "Noma'lum amal."
 
 
+async def generate_with_retry(contents, config, retries: int = 3):
+    last_error = None
+    for attempt in range(retries):
+        try:
+            return client.models.generate_content(
+                model=MODEL_NAME,
+                contents=contents,
+                config=config,
+            )
+        except Exception as e:
+            last_error = e
+            err_str = str(e)
+            if "503" in err_str or "UNAVAILABLE" in err_str:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    raise last_error
+
+
 def is_authorized(user_id: int) -> bool:
     return ALLOWED_USER_ID == 0 or user_id == ALLOWED_USER_ID
 
@@ -149,11 +168,7 @@ async def handle_message(message: types.Message):
     try:
         await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=context_prompt,
-            config=config,
-        )
+        response = await generate_with_retry(context_prompt, config)
 
         calls = getattr(response, "function_calls", None) or []
         if calls:
@@ -167,10 +182,9 @@ async def handle_message(message: types.Message):
                 + "\n".join(tool_results)
                 + "\nYuqoridagi natijaga asoslanib foydalanuvchiga qisqa va aniq javob ber."
             )
-            final_response = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=follow_up_prompt,
-                config=genai_types.GenerateContentConfig(
+            final_response = await generate_with_retry(
+                follow_up_prompt,
+                genai_types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
                     temperature=0.5,
                 ),
@@ -209,4 +223,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-        
+    
