@@ -11,6 +11,7 @@ from google.genai import types as genai_types
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
+MODEL_NAME = "gemini-3.8-flash"
 
 TASKS_FILE = "tasks.json"
 
@@ -27,10 +28,8 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 
-# Har bir foydalanuvchi xabarini qisqa kontekstda saqlaymiz
 chat_history = deque(maxlen=16)
 
-# Tool deklaratsiyalari
 AGENT_TOOLS = genai_types.Tool(
     function_declarations=[
         genai_types.FunctionDeclaration(
@@ -151,12 +150,11 @@ async def handle_message(message: types.Message):
         await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL_NAME,
             contents=context_prompt,
             config=config,
         )
 
-        # Agar model biror funksiyani (tool) chaqirishni so'rasa
         calls = getattr(response, "function_calls", None) or []
         if calls:
             tool_results = []
@@ -170,7 +168,7 @@ async def handle_message(message: types.Message):
                 + "\nYuqoridagi natijaga asoslanib foydalanuvchiga qisqa va aniq javob ber."
             )
             final_response = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=MODEL_NAME,
                 contents=follow_up_prompt,
                 config=genai_types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
@@ -212,4 +210,3 @@ async def main():
 if __name__ == "__main__":
     asyncio.run(main())
         
-  
