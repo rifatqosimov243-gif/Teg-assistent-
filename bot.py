@@ -712,7 +712,6 @@ async def start_handler(message: types.Message):
         "• /help — batafsil qo'llanma",
     )
 
-
 @dp.message(Command("help"))
 async def help_handler(message: types.Message):
     uid = message.from_user.id if message.from_user else 0
@@ -728,13 +727,11 @@ async def help_handler(message: types.Message):
         "   (Eslatma: odam avval botga /start bosgan bo'lishi kerak, aks holda Telegram botga yozishga ruxsat bermaydi.)",
     )
 
-
 @dp.message(Command("tasks"))
 async def tasks_cmd(message: types.Message):
     if not is_authorized(message.from_user.id if message.from_user else 0):
         return
     await send_long_message(message, list_tasks_item())
-
 
 @dp.message(Command("clear"))
 async def clear_cmd(message: types.Message):
@@ -744,13 +741,11 @@ async def clear_cmd(message: types.Message):
     user_histories[uid].clear()
     await message.answer("Suhbat xotirasi tozalandi.")
 
-
 @dp.message(Command("reminders"))
 async def reminders_cmd(message: types.Message):
     if not is_authorized(message.from_user.id if message.from_user else 0):
         return
     await send_long_message(message, list_reminders_text())
-
 
 @dp.message(Command("del_rem"))
 async def del_rem_cmd(message: types.Message):
@@ -763,7 +758,6 @@ async def del_rem_cmd(message: types.Message):
     async with state_lock:
         res = cancel_reminder_text(int(parts[1]))
     await message.answer(res)
-
 
 @dp.message(Command("digest"))
 async def digest_cmd(message: types.Message):
@@ -782,7 +776,6 @@ async def digest_cmd(message: types.Message):
         _save_state(st)
     await message.answer(f"Kunlik avto-xabar vaqti {fmt} ga o'rnatildi.")
 
-
 @dp.message(Command("remind_every"))
 async def remind_every_cmd(message: types.Message):
     if not is_authorized(message.from_user.id if message.from_user else 0):
@@ -799,7 +792,6 @@ async def remind_every_cmd(message: types.Message):
         st["last_nudge_ts"] = now_local().timestamp()
         _save_state(st)
     await message.answer("O'chirildi." if hours == 0 else f"Har {hours} soatda bajarilmagan vazifalarni eslataman.")
-
 
 @dp.message(Command("add_person"))
 async def add_person_cmd(message: types.Message):
@@ -831,13 +823,11 @@ async def add_person_cmd(message: types.Message):
         _save_people(people)
     await message.answer(f"Qo'shildi #{next_id}: {name} (`{chat_id_str}`), har {hours} soatda AI xabar yuboriladi.")
 
-
 @dp.message(Command("people"))
 async def people_cmd(message: types.Message):
     if not is_authorized(message.from_user.id if message.from_user else 0):
         return
     await send_long_message(message, list_people_text())
-
 
 @dp.message(Command("del_person"))
 async def del_person_cmd(message: types.Message):
@@ -853,7 +843,6 @@ async def del_person_cmd(message: types.Message):
         new_people = [p for p in people if p.get("id") != pid]
         _save_people(new_people)
     await message.answer(f"#{pid} o'chirildi." if len(new_people) < len(people) else f"#{pid} topilmadi.")
-
 
 @dp.message(Command("send_now"))
 async def send_now_cmd(message: types.Message):
@@ -883,7 +872,6 @@ async def send_now_cmd(message: types.Message):
         await message.answer(f"{target['name']} ga yuborildi:\n\n{ai_msg}")
     except Exception as e:
         await message.answer(f"Yuborilmadi ({target['name']} botga /start bosmagan bo'lishi mumkin): {str(e)[:180]}")
-
 
 @dp.message(Command("img"))
 async def img_cmd(message: types.Message):
@@ -1137,7 +1125,6 @@ async def scheduler_loop():
 
         await asyncio.sleep(20)
 
-
 async def keep_alive_loop():
     if not RENDER_EXTERNAL_URL:
         return
@@ -1152,10 +1139,8 @@ async def keep_alive_loop():
             pass
         await asyncio.sleep(600)
 
-
 async def health_check(request):
     return web.Response(text="Personal AI Agent ishlayapti!")
-
 
 async def start_web_server():
     app = web.Application()
@@ -1166,8 +1151,6 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     print(f"[INFO] Web server {port}-portda ishga tushdi.")
-
-
 async def polling_loop():
     while True:
         try:
@@ -1179,7 +1162,6 @@ async def polling_loop():
         except Exception as e:
             print(f"[ERROR] Polling uzildi, 3 soniyadan keyin qayta ulanadi: {e}")
             await asyncio.sleep(3)
-
 
 async def main():
     await start_web_server()
