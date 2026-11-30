@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 from collections import deque
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
@@ -15,19 +16,15 @@ ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
 MODELS = [
     "gemini-3.8-flash",
     "gemini-3.8-flash-lite",
-    "gemini-3.7-flash",
     "gemini-2.5-flash",
+    "gemini-2.0-flash",
 ]
 
 TASKS_FILE = "tasks.json"
 
 SYSTEM_PROMPT = """
 Sen foydalanuvchining shaxsiy AI yordamchisi va kunlik ko'makchisisan.
-Qoidalar:
-- Qisqa, lo'nda, aniq va do'stona uslubda javob ber. Keraksiz uzun kirish so'zlaridan qoch.
-- Agar foydalanuvchi biror ishni vazifalarga qo'shishni, eslatib qo'yishni, ro'yxatni ko'rishni yoki bajarilganini o'chirishni so'rasa, tegishli tool'dan foydalan.
-- Kod, tarjima, g'oya yoki tahlil so'ralganda darhol tayyor va amaliy natija ber.
-- Asosiy til: O'zbek tili.
+Qisqa, lo'nda, aniq va do'stona uslubda O'zbek tilida javob ber.
 """
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -36,53 +33,16 @@ dp = Dispatcher()
 
 chat_history = deque(maxlen=16)
 
-AGENT_TOOLS = genai_types.Tool(
-    function_declarations=[
-        genai_types.FunctionDeclaration(
-            name="add_task",
-            description="Foydalanuvchining vazifalar ro'yxatiga yangi vazifa qo'shadi.",
-            parameters=genai_types.Schema(
-                type=genai_types.Type.OBJECT,
-                properties={
-                    "task": genai_types.Schema(
-                        type=genai_types.Type.STRING,
-                        description="Qo'shiladigan vazifa matni (masalan: Ertaga soat 9:00 da darsga borish)",
-                    )
-                },
-                required=["task"],
-            ),
-        ),
-        genai_types.FunctionDeclaration(
-            name="list_tasks",
-            description="Foydalanuvchining barcha saqlangan vazifalari ro'yxatini qaytaradi.",
-            parameters=genai_types.Schema(
-                type=genai_types.Type.OBJECT,
-                properties={},
-            ),
-        ),
-        genai_types.FunctionDeclaration(
-            name="complete_task",
-            description="Berilgan tartib raqamidagi vazifani bajarilgan deb belgilab ro'yxatdan o'chiradi.",
-            parameters=genai_types.Schema(
-                type=genai_types.Type.OBJECT,
-                properties={
-                    "task_number": genai_types.Schema(
-                        type=genai_types.Type.INTEGER,
-                        description="O'chiriladigan vazifaning 1 dan boshlanuvchi tartib raqami",
-                    )
-                },
-                required=["task_number"],
-            ),
-        ),
-    ]
-)
-
 
 def _load_tasks() -> list[str]:
     if not os.path.exists(TASKS_FILE):
         return []
-    with open(TASKS_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(TASKS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
 def _save_tasks(tasks: list[str]):
@@ -90,73 +50,87 @@ def _save_tasks(tasks: list[str]):
         json.dump(tasks, f, ensure_ascii=False, indent=2)
 
 
-def run_tool(name: str, args: dict) -> str:
-    if name == "add_task":
-        task_text = str(args.get("task", "")).strip()
-        if not task_text:
-            return "Vazifa matni bo'sh bo'lmasligi kerak."
-        tasks = _load_tasks()
-        tasks.append(task_text)
+def add_task_item(task_text: str) -> str:
+    cleaned = task_text.strip().strip('"').strip("'")
+    if not cleaned:
+        return "Vazifa matnini yozing. Masalan: `Ertaga soat 9:00 da darsga borishni vazifalarga qo'sh`"
+    tasks = _load_tasks()
+    tasks.append(cleaned)
+    _save_tasks(tasks)
+    return f"Qo'shildi ({len(tasks)}-vazifa): {cleaned}"
+
+
+def list_tasks_item() -> str:
+    tasks = _load_tasks()
+    if not tasks:
+        return "Hozircha vazifalar ro'yxati bo'sh."
+    lines = [f"{i + 1}. {t}" for i, t in enumerate(tasks)]
+    return "Vazifalaringiz:\n" + "\n".join(lines)
+
+
+def complete_task_item(num: int) -> str:
+    tasks = _load_tasks()
+    if 1 <= num <= len(tasks):
+        removed = tasks.pop(num - 1)
         _save_tasks(tasks)
-        return f"Vazifa qo'shildi: '{task_text}'. Jami: {len(tasks)} ta."
-
-    if name == "list_tasks":
-        tasks = _load_tasks()
-        if not tasks:
-            return "Hozircha vazifalar ro'yxati bo'sh."
-        return "\n".join(f"{i + 1}. {t}" for i, t in enumerate(tasks))
-
-    if name == "complete_task":
-        num = int(args.get("task_number", 0))
-        tasks = _load_tasks()
-        if 1 <= num <= len(tasks):
-            removed = tasks.pop(num - 1)
-            _save_tasks(tasks)
-            return f"Bajarildi va o'chirildi: '{removed}'."
-        return "Bunday raqamli vazifa topilmadi."
-
-    return "Noma'lum amal."
+        return f"Bajarildi va o'chirildi: {removed}"
+    return f"{num}-raqamli vazifa topilmadi."
 
 
-def _local_fallback_task_handler(text: str) -> str | None:
-    lower = text.lower()
-    if any(k in lower for k in ["vazifalarim", "qanday vazifa", "ro'yxat", "royxat", "vazifalarni ko'rsat", "vazifalarni korsat"]):
-        return run_tool("list_tasks", {})
-    if "qo'sh" in lower or "qosh" in lower:
-        cleaned = (
-            text.replace("vazifalarimga qo'sh", "")
-            .replace("vazifalarimga qosh", "")
-            .replace("vazifalarga qo'sh", "")
-            .replace("vazifalarga qosh", "")
-            .replace("qo'shib qo'y", "")
-            .replace("qoshib qoy", "")
-            .strip()
-        )
-        if cleaned:
-            return run_tool("add_task", {"task": cleaned})
+def handle_task_commands(text: str) -> str | None:
+    lower = text.lower().strip()
+
+    # Vazifalar ro'yxatini ko'rish
+    if any(k in lower for k in ["vazifalar", "qanday vazifa", "ro'yxat", "royxat", "vazifa ko'rsat", "vazifa korsat"]):
+        if not any(w in lower for w in ["qo'sh", "qosh", "bajardim", "o'chir", "ochir"]):
+            return list_tasks_item()
+
+    # Vazifani bajarilgan deb belgilash / o'chirish (masalan: "1-vazifani bajardim" yoki "2 ni o'chir")
+    if any(k in lower for k in ["bajardim", "bajarildi", "o'chir", "ochir", "olib tashla"]):
+        m = re.search(r"(\d+)", lower)
+        if m:
+            return complete_task_item(int(m.group(1)))
+
+    # Vazifa qo'shish
+    if any(k in lower for k in ["qo'sh", "qosh", "eslat"]):
+        task_part = text
+        patterns = [
+            r"(?i)vazifalar(?:imga|ga)?\s*(?:qo'sh|qosh)(?:ib\s*qo'y|ib\s*qoy)?\s*",
+            r"(?i)vazifa\s*(?:qo'sh|qosh)(?:ib\s*qo'y|ib\s*qoy)?\s*",
+            r"(?i)(?:qo'sh|qosh)(?:ib\s*qo'y|ib\s*qoy)?\s*",
+            r"(?i)eslat(?:ib\s*qo'y|ib\s*qoy)?\s*",
+        ]
+        for p in patterns:
+            task_part = re.sub(p, " ", task_part).strip()
+        task_part = re.sub(r"(?i)\s+(?:ni|ni\s+vazifalarga|vazifalarga|vazifalarimga)\s*$", "", task_part).strip()
+        return add_task_item(task_part)
+
     return None
 
 
-async def generate_with_retry(contents, config):
-    last_error = None
+async def ask_gemini(prompt: str) -> str | None:
     for model_name in MODELS:
         for attempt in range(2):
             try:
-                return client.models.generate_content(
+                resp = client.models.generate_content(
                     model=model_name,
-                    contents=contents,
-                    config=config,
+                    contents=prompt,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        temperature=0.5,
+                    ),
                 )
+                if resp and resp.text and resp.text.strip():
+                    return resp.text.strip()
             except Exception as e:
-                last_error = e
-                err_str = str(e)
-                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
-                    await asyncio.sleep(1.2 * (attempt + 1))
+                err = str(e)
+                if "503" in err or "UNAVAILABLE" in err or "429" in err:
+                    await asyncio.sleep(0.8 * (attempt + 1))
                     continue
-                if "404" in err_str or "NOT_FOUND" in err_str:
+                if "404" in err or "NOT_FOUND" in err:
                     break
-                raise
-    raise last_error
+                break
+    return None
 
 
 def is_authorized(user_id: int) -> bool:
@@ -184,56 +158,29 @@ async def handle_message(message: types.Message):
         return
 
     user_text = message.text.strip()
+    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+
+    # 1. Avval vazifa buyruqlarini darhol va xatosiz bajaramiz
+    task_reply = handle_task_commands(user_text)
+    if task_reply:
+        chat_history.append(f"Foydalanuvchi: {user_text}")
+        chat_history.append(f"Yordamchi: {task_reply}")
+        await message.answer(task_reply)
+        return
+
+    # 2. Qolgan savollarga AI orqali javob beramiz
     chat_history.append(f"Foydalanuvchi: {user_text}")
     context_prompt = "\n".join(chat_history)
+    ai_reply = await ask_gemini(context_prompt)
 
-    config = genai_types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
-        tools=[AGENT_TOOLS],
-        temperature=0.5,
-    )
-
-    try:
-        await bot.send_chat_action(chat_id=message.chat.id, action="typing")
-
-        response = await generate_with_retry(context_prompt, config)
-
-        calls = getattr(response, "function_calls", None) or []
-        if calls:
-            tool_results = []
-            for fc in calls:
-                res = run_tool(fc.name, dict(fc.args or {}))
-                tool_results.append(f"[{fc.name} natijasi]: {res}")
-
-            follow_up_prompt = (
-                f"{context_prompt}\n"
-                + "\n".join(tool_results)
-                + "\nYuqoridagi natijaga asoslanib foydalanuvchiga qisqa va aniq javob ber."
-            )
-            try:
-                final_response = await generate_with_retry(
-                    follow_up_prompt,
-                    genai_types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        temperature=0.5,
-                    ),
-                )
-                reply_text = (final_response.text or "\n".join(tool_results)).strip()
-            except Exception:
-                reply_text = "\n".join(tool_results)
-        else:
-            reply_text = (response.text or "Bajarildi.").strip()
-
-        chat_history.append(f"Yordamchi: {reply_text}")
-        await message.answer(reply_text)
-
-    except Exception as e:
-        print(f"Xatolik: {e}")
-        local_res = _local_fallback_task_handler(user_text)
-        if local_res:
-            await message.answer(f"{local_res}\n(Server vaqtincha band bo'lsa ham vazifa saqlandi.)")
-            return
-        await message.answer("Serverda vaqtinchalik yuklama bor. 10–15 soniyadan keyin yana yozib ko'ring.")
+    if ai_reply:
+        chat_history.append(f"Yordamchi: {ai_reply}")
+        await message.answer(ai_reply)
+    else:
+        await message.answer(
+            "Hozir AI modellari vaqtincha javob bermayapti, lekin vazifalar boshqaruvi ishlaydi.\n"
+            "Masalan: `Ertaga soat 9:00 da darsga borishni vazifalarga qo'sh` yoki `Vazifalar`"
+        )
 
 
 async def health_check(request):
