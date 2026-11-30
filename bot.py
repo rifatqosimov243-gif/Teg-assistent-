@@ -1,10 +1,9 @@
-import ast
 import asyncio
 import io
 import json
-import operator
 import os
 import re
+import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -15,7 +14,8 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile
 from google import genai
 from google.genai import types as genai_types
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
+from pydantic import BaseModel
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -31,24 +31,35 @@ try:
 except Exception:
     TZ = ZoneInfo("Asia/Tashkent")
 
-TEXT_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-]
+TEXT_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+IMAGE_MODELS = ["gemini-2.5-flash-image", "gemini-3.1-flash-lite-image"]
 
 TASKS_FILE = "tasks.json"
 STATE_FILE = "reminders.json"
 PEOPLE_FILE = "contacts.json"
 MAX_TG_LEN = 4000
+MAX_STORED_PHOTOS = 20
 
 SYSTEM_PROMPT = """
 Sen foydalanuvchining kuchli, aqlli va ishonchli shaxsiy AI yordamchisisisan.
 Qoidalar:
 - Qisqa, lo'nda, aniq, foydali va do'stona uslubda javob ber.
 - Keraksiz kirish gaplarsiz darhol aniq javob yoki tayyor natija ber.
-- Asosiy til: O'zbek tili (foydalanuvchi boshqa tilda so'rasa, o'sha tilda javob ber).
+- Hech qachon ichki kod, JSON yoki texnik ma'lumotni foydalanuvchiga chiqarma.
+- Asosiy til: O'zbek tili.
 """
+
+
+class AIIntent(BaseModel):
+    action: str  # "chat" | "add_task" | "list_tasks" | "done_task" | "clear_tasks" | "add_reminder" | "list_reminders" | "generate_image" | "edit_last_image"
+    reply: str = ""
+    task_text: str = ""
+    task_number: int = 0
+    reminder_text: str = ""
+    delay_minutes: int = 0
+    run_at: str = ""  # "YYYY-MM-DD HH:MM"
+    image_prompt: str = ""
+
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(token=TELEGRAM_TOKEN)
@@ -56,7 +67,8 @@ dp = Dispatcher()
 
 histories: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=16))
 last_photos: dict[int, bytes] = {}
-cached_model: str | None = None
+cached_text_model: str | None = None
+cached_image_model: str | None = None
 lock = asyncio.Lock()
 
 
@@ -79,8 +91,19 @@ def load_json(path: str, default):
 
 
 def save_json(path: str, data):
-    with open(path, "w", encoding="utf-8") as f:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+def store_user_photo(uid: int, data: bytes):
+    if uid in last_photos:
+        del last_photos[uid]
+    last_photos[uid] = data
+    while len(last_photos) > MAX_STORED_PHOTOS:
+        oldest_key = next(iter(last_photos))
+        del last_photos[oldest_key]
 
 
 def get_state() -> dict:
@@ -105,7 +128,6 @@ async def send_safe_text(chat_id: int, text: str):
     if len(content) <= MAX_TG_LEN:
         await bot.send_message(chat_id=chat_id, text=content)
         return
-
     while len(content) > MAX_TG_LEN:
         split_idx = content.rfind("\n", 0, MAX_TG_LEN)
         if split_idx < MAX_TG_LEN // 2:
@@ -114,7 +136,6 @@ async def send_safe_text(chat_id: int, text: str):
         if part:
             await bot.send_message(chat_id=chat_id, text=part)
         content = content[split_idx:].strip()
-
     if content:
         await bot.send_message(chat_id=chat_id, text=content)
 
@@ -123,75 +144,10 @@ async def reply_safe(message: types.Message, text: str):
     await send_safe_text(message.chat.id, text)
 
 
-# ==================== XAVFSIZ MATEMATIK KALKULYATOR ====================
-
-_BIN_OPS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-_UNARY_OPS = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
-
-
-def _eval_ast(node):
-    if isinstance(node, ast.Expression):
-        return _eval_ast(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return node.value
-    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-        left = _eval_ast(node.left)
-        right = _eval_ast(node.right)
-        if isinstance(node.op, ast.Pow) and isinstance(right, (int, float)) and abs(right) > 1000:
-            raise ValueError("Daraja juda katta")
-        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
-            raise ZeroDivisionError("Nolga bo'lish mumkin emas")
-        return _BIN_OPS[type(node.op)](left, right)
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-        return _UNARY_OPS[type(node.op)](_eval_ast(node.operand))
-    raise ValueError("Ruxsat etilmagan ifoda")
-
-
-def try_calculate(text: str) -> str | None:
-    expr = text.strip().lower()
-    expr = expr.replace("×", "*").replace("x", "*").replace("÷", "/").replace(":", "/")
-    expr = expr.replace(",", ".")
-    expr = re.sub(r"\^", "**", expr)
-    expr = re.sub(r"^(hisobla|hisoblab\s*ber|necha\s*bo'ladi|qancha)\s*:?\s*", "", expr).rstrip("=? ")
-
-    if not expr or not re.search(r"[+\-*/%]", expr):
-        return None
-    if not re.fullmatch(r"[0-9+\-*/().%\s]+", expr):
-        return None
-    if not re.search(r"\d", expr):
-        return None
-
-    try:
-        tree = ast.parse(expr, mode="eval")
-        val = _eval_ast(tree)
-        if isinstance(val, float) and val.is_integer():
-            val = int(val)
-        elif isinstance(val, float):
-            val = round(val, 8)
-        return f"Natija: {val}"
-    except ZeroDivisionError:
-        return "Xatolik: nolga bo'lish mumkin emas."
-    except Exception:
-        return None
-
-
-# ==================== VAZIFALAR & ESLATMALAR ====================
-
 def add_task(task_text: str) -> str:
     cleaned = re.sub(r"\s+", " ", task_text).strip(" .,-\"'`")
     if not cleaned:
-        return "Vazifa matnini yozing. Masalan: `Ertaga 09:00 da darsga borishni vazifalarga qo'sh`"
+        return "Qanday vazifa qo'shishni yozing."
     tasks = load_json(TASKS_FILE, [])
     if not isinstance(tasks, list):
         tasks = []
@@ -215,7 +171,7 @@ def remove_or_complete_task(num: int) -> str:
         done = tasks.pop(num - 1)
         save_json(TASKS_FILE, tasks)
         return f"Bajarildi va o'chirildi: {done}"
-    return f"{num}-raqamli vazifa topilmadi. Jami {len(tasks)} ta vazifa bor."
+    return f"{num}-raqamli vazifa topilmadi."
 
 
 def clear_tasks() -> str:
@@ -223,14 +179,14 @@ def clear_tasks() -> str:
     return "Barcha vazifalar tozalandi."
 
 
-def add_reminder(text: str, run_dt: datetime) -> str:
+def add_reminder_at(text: str, run_dt: datetime) -> str:
     st = get_state()
     reminders = st["reminders"]
     rid = max([int(r.get("id", 0)) for r in reminders], default=0) + 1
     stamp = run_dt.strftime("%Y-%m-%d %H:%M")
-    reminders.append({"id": rid, "text": text.strip(), "run_at": stamp, "sent": False})
+    reminders.append({"id": rid, "text": text.strip() or "Eslatma", "run_at": stamp, "sent": False})
     save_json(STATE_FILE, st)
-    return f"Eslatma #{rid} saqlandi ({stamp}): {text.strip()}"
+    return f"Eslatma #{rid} saqlandi ({stamp}): {text.strip() or 'Eslatma'}"
 
 
 def list_reminders() -> str:
@@ -243,83 +199,15 @@ def list_reminders() -> str:
             f"Vazifa eslatmasi: har {st.get('nudge_hours', 6)} soatda (`/remind_every 6`)"
         )
     return "Faol eslatmalar:\n" + "\n".join(f"#{r['id']} | {r['run_at']} — {r['text']}" for r in active)
-
-
-def parse_reminder(text: str) -> str | None:
-    low = text.lower().strip()
-    if "eslat" not in low:
-        return None
-
-    now = now_local()
-    m_rel = re.search(r"(\d+)\s*(daqiqa|minut|soat)(?:dan)?\s*(?:keyin|so'ng|song)?", low)
-    if m_rel:
-        val = int(m_rel.group(1))
-        unit = m_rel.group(2)
-        dt = now + (timedelta(minutes=val) if unit.startswith(("daqiqa", "minut")) else timedelta(hours=val))
-        clean = re.sub(r"(?i)\b\d+\s*(?:daqiqa|minut|soat)(?:dan)?\s*(?:keyin|so'ng|song)?\b", " ", text)
-        clean = re.sub(r"(?i)\b(?:menga|meni|unga|soat|da|ni|deb|haqida|eslat(?:ib\s*qo'y|ib\s*qoy)?|eslatma)\b", " ", clean)
-        clean = re.sub(r"\s+", " ", clean).strip(" .,-\"'") or "Eslatma"
-        return add_reminder(clean, dt)
-
-    m_tm = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", low)
-    if m_tm:
-        hh, mm = int(m_tm.group(1)), int(m_tm.group(2))
-        day = (now + timedelta(days=1)).date() if "ertaga" in low else now.date()
-        dt = datetime(day.year, day.month, day.day, hh, mm, tzinfo=TZ)
-        if "ertaga" not in low and dt <= now:
-            dt += timedelta(days=1)
-        clean = re.sub(r"(?i)\b(?:ertaga|bugun|soat|da|menga|meni|ni|deb|haqida|eslat(?:ib\s*qo'y|ib\s*qoy)?|eslatma)\b", " ", text)
-        clean = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", " ", clean)
-        clean = re.sub(r"\s+", " ", clean).strip(" .,-\"'") or "Eslatma"
-        return add_reminder(clean, dt)
-
-    return None
-
-
-def handle_task_and_reminder(text: str) -> str | None:
-    low = text.lower().strip()
-    if low.startswith("/"):
-        return None
-
-    rem = parse_reminder(text)
-    if rem:
-        return rem
-
-    if any(k in low for k in ["vazifalarni tozala", "barcha vazifani o'chir", "barcha vazifani ochir", "hammasini o'chir", "hammasini ochir"]):
-        return clear_tasks()
-
-    if any(k in low for k in ["qo'sh", "qosh"]):
-        clean = re.sub(
-            r"(?i)\b(?:vazifalar(?:imga|ga)?|vazifa|qo'sh(?:ib\s*qo'y|ib\s*qoy)?|qosh(?:ib\s*qo'y|ib\s*qoy)?|ni)\b",
-            " ",
-            text,
-        )
-        clean = re.sub(r"\s+", " ", clean).strip(" .,-\"'")
-        return add_task(clean)
-
-    if any(k in low for k in ["bajardim", "bajarildi", "o'chir", "ochir", "olib tashla", "yakunladim"]):
-        m = re.search(r"(\d+)", low)
-        if m:
-            return remove_or_complete_task(int(m.group(1)))
-
-    if low in {"vazifalar", "vazifalarim", "vazifa", "ro'yxat", "royxat"} or any(
-        k in low for k in ["qanday vazifa", "vazifalarni ko'rsat", "vazifalarni korsat"]
-    ):
-        return list_tasks()
-
-    return None
-
-
-# ==================== GEMINI AI ====================
-
-def _discover_models() -> list[str]:
+    def _discover_text_models() -> list[str]:
     found = list(TEXT_MODELS)
     try:
         for m in client.models.list():
             name = (getattr(m, "name", "") or "").replace("models/", "").strip()
-            if not name or "gemini" not in name.lower():
+            low = name.lower()
+            if not name or "gemini" not in low or "image" in low:
                 continue
-            if any(skip in name.lower() for skip in ["embedding", "imagen", "veo", "aqa", "tts"]):
+            if any(skip in low for skip in ["embedding", "imagen", "veo", "aqa", "tts"]):
                 continue
             if name not in found:
                 found.append(name)
@@ -328,34 +216,47 @@ def _discover_models() -> list[str]:
     return found
 
 
-def _call_model_sync(model_name: str, prompt: str, sys_prompt: str) -> str:
+def _call_text_sync(model_name: str, contents, sys_prompt: str, schema=None):
+    cfg_kwargs = {
+        "system_instruction": sys_prompt,
+        "temperature": 0.45 if schema else 0.55,
+    }
+    if schema is not None:
+        cfg_kwargs["response_mime_type"] = "application/json"
+        cfg_kwargs["response_schema"] = schema
+
     resp = client.models.generate_content(
         model=model_name,
-        contents=prompt,
-        config=genai_types.GenerateContentConfig(
-            system_instruction=sys_prompt,
-            temperature=0.55,
-        ),
+        contents=contents,
+        config=genai_types.GenerateContentConfig(**cfg_kwargs),
     )
+    if schema is not None and getattr(resp, "parsed", None) is not None:
+        return resp.parsed
     txt = getattr(resp, "text", None)
     return txt.strip() if txt else ""
 
 
-async def ask_gemini(prompt: str, sys_prompt: str = SYSTEM_PROMPT) -> str:
-    global cached_model
-    candidates = await asyncio.to_thread(_discover_models)
-    if cached_model:
-        if cached_model in candidates:
-            candidates.remove(cached_model)
-        candidates.insert(0, cached_model)
+async def ask_gemini(prompt: str, sys_prompt: str = SYSTEM_PROMPT, image_bytes: bytes | None = None) -> str:
+    global cached_text_model
+    candidates = await asyncio.to_thread(_discover_text_models)
+    if cached_text_model:
+        if cached_text_model in candidates:
+            candidates.remove(cached_text_model)
+        candidates.insert(0, cached_text_model)
+
+    contents = (
+        [genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"), prompt]
+        if image_bytes
+        else prompt
+    )
 
     last_err = ""
     for m_name in candidates:
         for attempt in range(2):
             try:
-                out = await asyncio.to_thread(_call_model_sync, m_name, prompt, sys_prompt)
-                if out:
-                    cached_model = m_name
+                out = await asyncio.to_thread(_call_text_sync, m_name, contents, sys_prompt, None)
+                if isinstance(out, str) and out:
+                    cached_text_model = m_name
                     return out
             except Exception as e:
                 last_err = str(e)
@@ -366,13 +267,48 @@ async def ask_gemini(prompt: str, sys_prompt: str = SYSTEM_PROMPT) -> str:
                 break
 
     detail = f" ({last_err[:120]})" if last_err else ""
-    return (
-        f"AI modeli hozir vaqtincha javob bera olmadi{detail}.\n"
-        "Lekin kalkulyator, vazifalar (`Vazifalar`), eslatmalar va rasm tahrirlash ishlaydi."
+    return f"AI modeli hozir vaqtincha javob bera olmadi{detail}."
+
+
+async def detect_intent_with_ai(user_text: str, history_text: str, has_last_photo: bool) -> AIIntent:
+    global cached_text_model
+    candidates = await asyncio.to_thread(_discover_text_models)
+    if cached_text_model:
+        if cached_text_model in candidates:
+            candidates.remove(cached_text_model)
+        candidates.insert(0, cached_text_model)
+
+    now_str = now_local().strftime("%Y-%m-%d %H:%M")
+    router_prompt = (
+        f"Hozirgi mahalliy vaqt: {now_str}\n"
+        f"Oxirgi rasm mavjudmi: {'ha' if has_last_photo else 'yoq'}\n"
+        f"Oxirgi suhbat:\n{history_text}\n\n"
+        f"Foydalanuvchi xabari: {user_text}\n\n"
+        "Foydalanuvchi niyatini aniqlab, faqat mos actionni tanla:\n"
+        "- oddiy savol, suhbat, hisob-kitob yoki maslahat -> action='chat', javobni 'reply' ga yoz.\n"
+        "- vazifa qo'shish -> action='add_task', 'task_text' ga vazifa matnini yoz.\n"
+        "- vazifalar ro'yxatini ko'rish -> action='list_tasks'.\n"
+        "- vazifani bajarilgan/o'chirilgan deb belgilash -> action='done_task', 'task_number' ga raqamni yoz.\n"
+        "- barcha vazifani tozalash -> action='clear_tasks'.\n"
+        "- eslatma qo'yish -> action='add_reminder', 'reminder_text' ga eslatma matnini yoz; "
+        "agar necha daqiqa/soatdan keyin bo'lsa 'delay_minutes' ni daqiqada ko'rsat, aks holda 'run_at' ni 'YYYY-MM-DD HH:MM' formatda yoz.\n"
+        "- faol eslatmalarni ko'rish -> action='list_reminders'.\n"
+        "- yangi rasm chizib berish so'ralsa -> action='generate_image', 'image_prompt' ga inglizcha aniq rasm prompti yoz.\n"
+        "- avvalgi rasmga biror narsa qo'shish yoki rasmni o'zgartirish so'ralsa -> action='edit_last_image', 'image_prompt' ga o'zgartirish tavsifini yoz."
     )
 
+    for m_name in candidates:
+        try:
+            parsed = await asyncio.to_thread(_call_text_sync, m_name, router_prompt, SYSTEM_PROMPT, AIIntent)
+            if isinstance(parsed, AIIntent):
+                cached_text_model = m_name
+                return parsed
+        except Exception:
+            continue
 
-# ==================== RASM YARATISH VA TAHRIRLASH ====================
+    fallback_reply = await ask_gemini(f"{history_text}\nFoydalanuvchi: {user_text}".strip())
+    return AIIntent(action="chat", reply=fallback_reply)
+
 
 def _get_font(size: int):
     paths = [
@@ -388,15 +324,20 @@ def _get_font(size: int):
     return ImageFont.load_default()
 
 
-def _make_card(title_text: str) -> Image.Image:
+def _detect_mime(img_bytes: bytes) -> str:
+    if img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if img_bytes.startswith(b"RIFF") and b"WEBP" in img_bytes[:16]:
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _make_fallback_card(title_text: str) -> bytes:
     w, h = 900, 900
     img = Image.new("RGB", (w, h), (20, 28, 48))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle([60, 140, 840, 760], radius=32, fill=(30, 42, 70), outline=(90, 160, 255), width=3)
-    font_h = _get_font(40)
-    font_b = _get_font(30)
-    draw.text((100, 190), "AI STUDIO", fill=(130, 195, 255), font=font_h)
-
+    draw.text((100, 190), "AI STUDIO", fill=(130, 195, 255), font=_get_font(40))
     words = title_text.strip().split()
     lines, cur = [], ""
     for wd in words:
@@ -409,63 +350,72 @@ def _make_card(title_text: str) -> Image.Image:
             cur = wd
     if cur:
         lines.append(cur)
-
     y = 290
     for ln in lines[:8]:
-        draw.text((100, y), ln, fill=(245, 248, 255), font=font_b)
+        draw.text((100, y), ln, fill=(245, 248, 255), font=_get_font(30))
         y += 48
-    return img
-
-
-def process_image_sync(prompt: str, src_bytes: bytes | None = None) -> bytes:
-    if not src_bytes:
-        try:
-            res = client.models.generate_images(
-                model="imagen-3.0-generate-002",
-                prompt=prompt,
-                config=genai_types.GenerateImagesConfig(number_of_images=1, output_mime_type="image/png"),
-            )
-            gen = getattr(res, "generated_images", None) or []
-            if gen:
-                b = getattr(getattr(gen[0], "image", None), "image_bytes", None)
-                if b:
-                    return bytes(b)
-        except Exception:
-            pass
-        img = _make_card(prompt)
-    else:
-        img = Image.open(io.BytesIO(src_bytes)).convert("RGB")
-        low = prompt.lower()
-        if any(k in low for k in ["oq-qora", "kulrang", "gray", "b&w"]):
-            img = img.convert("L").convert("RGB")
-        if any(k in low for k in ["xira", "blur"]):
-            img = img.filter(ImageFilter.GaussianBlur(radius=4))
-        if any(k in low for k in ["keskin", "sharp"]):
-            img = img.filter(ImageFilter.SHARPEN)
-        if any(k in low for k in ["yorqin", "bright"]):
-            img = ImageEnhance.Brightness(img).enhance(1.35)
-        if any(k in low for k in ["kontrast", "contrast"]):
-            img = ImageEnhance.Contrast(img).enhance(1.35)
-        if any(k in low for k in ["aylantir", "rotate"]):
-            m = re.search(r"(\d+)", low)
-            deg = int(m.group(1)) if m else 90
-            img = img.rotate(-deg, expand=True)
-
-        m_q = re.search(r"['\"](.+?)['\"]", prompt)
-        label = m_q.group(1) if m_q else (prompt if any(k in low for k in ["yoz", "matn", "text"]) else "")
-        if label:
-            draw = ImageDraw.Draw(img)
-            fnt = _get_font(max(22, min(img.width, img.height) // 20))
-            draw.text((25, max(20, img.height - 70)), label[:55], fill=(255, 255, 255), font=fnt)
-
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
 
 
-# ==================== BUYRUQLAR ====================
+def _extract_image_bytes(resp) -> bytes | None:
+    for cand in getattr(resp, "candidates", None) or []:
+        content = getattr(cand, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            inline = getattr(part, "inline_data", None)
+            data = getattr(inline, "data", None) if inline else None
+            if data:
+                return bytes(data) if not isinstance(data, bytes) else data
+    return None
 
-@dp.message(CommandStart())
+
+def _build_edit_instruction(user_prompt: str) -> str:
+    return (
+        f"Edit this exact photo according to the user's request: {user_prompt}. "
+        "Keep the original environment, road, lighting, and perspective realistic and consistent "
+        "with the scene, and naturally integrate any requested object or change."
+    )
+
+
+def generate_or_edit_image_sync(prompt: str, src_bytes: bytes | None = None) -> tuple[bytes, str | None]:
+    global cached_image_model
+    models = list(IMAGE_MODELS)
+    if cached_image_model:
+        if cached_image_model in models:
+            models.remove(cached_image_model)
+        models.insert(0, cached_image_model)
+
+    contents = (
+        [genai_types.Part.from_bytes(data=src_bytes, mime_type=_detect_mime(src_bytes)), _build_edit_instruction(prompt)]
+        if src_bytes
+        else prompt
+    )
+
+    last_err = ""
+    for m_name in models:
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=m_name,
+                    contents=contents,
+                    config=genai_types.GenerateContentConfig(response_modalities=["IMAGE"]),
+                )
+                img_bytes = _extract_image_bytes(resp)
+                if img_bytes:
+                    cached_image_model = m_name
+                    return img_bytes, None
+                last_err = "Model rasm qaytarmadi"
+            except Exception as e:
+                last_err = str(e)
+                s = last_err.lower()
+                if "503" in s or "unavailable" in s or "429" in s or "resource_exhausted" in s:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                break
+
+    return _make_fallback_card(prompt), f"Rasm generatsiyada zaxira karta chiqdi ({last_err[:100]})."
+    @dp.message(CommandStart())
 async def cmd_start(m: types.Message):
     uid = m.from_user.id if m.from_user else 0
     if not is_allowed(uid):
@@ -477,13 +427,11 @@ async def cmd_start(m: types.Message):
     histories[uid].clear()
     await reply_safe(
         m,
-        "Bot tayyor va yangilandi!\n\n"
-        "• Vazifa: `Ertaga 09:00 da darsga borishni vazifalarga qo'sh`, `Vazifalar`, `1-vazifani bajardim`\n"
-        "• Eslatma: `10 daqiqadan keyin suv ichishni eslat` yoki `Ertaga 09:00 da darsni eslat`\n"
-        "• Hisobot: `/digest 08:30` | `/remind_every 6` | `/reminders`\n"
-        "• Odamga avto-xabar: `/add_person Ism chat_id soat Mavzu`, `/people`, `/del_person id`, `/send_now id`\n"
-        "• Rasm: `/img matn` yoki rasm yuborib `/img oq-qora` / `/img 'Matn'`\n"
-        "• Kalkulyator: `25 * 48`, `(100 - 15) / 5`",
+        "Bot tayyor! Barcha funksiyalar Gemini AI bilan ishlaydi.\n\n"
+        "• Savol, suhbat, hisob-kitob: oddiy matn yozing\n"
+        "• Vazifa va eslatma: masalan, `Ertaga 09:00 da darsga borishni vazifalarga qo'sh` yoki `15 daqiqadan keyin eslat`\n"
+        "• Rasm yaratish / o'zgartirish: rasm yuborib tagiga matn yozing (masalan: `Rasmga kobalt moshinasini joylab yasab ber`) yoki `/img matn`\n"
+        "• Hisobot va avto-xabar: `/digest 08:30`, `/remind_every 6`, `/add_person Ism chat_id soat Mavzu`, `/people`, `/send_now id`",
     )
 
 
@@ -550,7 +498,7 @@ async def cmd_add_person(m: types.Message):
     raw = (m.text or "").replace("/add_person", "", 1).strip()
     mt = re.match(r"^(\S+)\s+(-?\d+)\s+(\d+)\s*(.*)$", raw)
     if not mt:
-        await m.answer("Format: `/add_person Baxtiyor 123456789 24 Dars va o'qish bo'yicha motivatsiya`")
+        await m.answer("Format: `/add_person Baxtiyor 123456789 24 Dars bo'yicha motivatsiya`")
         return
     async with lock:
         people = load_json(PEOPLE_FILE, [])
@@ -562,7 +510,7 @@ async def cmd_add_person(m: types.Message):
             "name": mt.group(1),
             "chat_id": int(mt.group(2)),
             "hours": max(1, int(mt.group(3))),
-            "topic": mt.group(4).strip() or "Do'stona hol-ahvol so'rash va foydali maslahat",
+            "topic": mt.group(4).strip() or "Do'stona hol-ahvol so'rash",
             "last_sent": 0.0,
         })
         save_json(PEOPLE_FILE, people)
@@ -627,7 +575,7 @@ async def cmd_send_now(m: types.Message):
             save_json(PEOPLE_FILE, ps)
         await m.answer(f"{person['name']} ga yuborildi:\n\n{msg}")
     except Exception as e:
-        await m.answer(f"Yuborilmadi (foydalanuvchi botga /start bosmagan bo'lishi mumkin): {str(e)[:150]}")
+        await m.answer(f"Yuborilmadi: {str(e)[:150]}")
 
 
 @dp.message(Command("img"))
@@ -635,11 +583,14 @@ async def cmd_img(m: types.Message):
     uid = m.from_user.id if m.from_user else 0
     if not is_allowed(uid):
         return
-    prompt = (m.text or "").replace("/img", "", 1).strip() or "AI rasm"
+    prompt = (m.text or "").replace("/img", "", 1).strip()
+    if not prompt:
+        await m.answer("Format: `/img oq Cobalt mashinasi tuproq yo'lda`")
+        return
     await bot.send_chat_action(chat_id=m.chat.id, action="upload_photo")
-    img_bytes = await asyncio.to_thread(process_image_sync, prompt, last_photos.get(uid))
-    last_photos[uid] = img_bytes
-    await m.answer_photo(BufferedInputFile(img_bytes, filename="result.png"), caption=prompt[:100])
+    img_bytes, warn = await asyncio.to_thread(generate_or_edit_image_sync, prompt, None)
+    store_user_photo(uid, img_bytes)
+    await m.answer_photo(BufferedInputFile(img_bytes, filename="generated.png"), caption=(warn or prompt)[:200])
 
 
 @dp.message(F.photo)
@@ -650,15 +601,16 @@ async def on_photo(m: types.Message):
     buf = io.BytesIO()
     await bot.download(m.photo[-1], destination=buf)
     raw = buf.getvalue()
-    last_photos[uid] = raw
+    store_user_photo(uid, raw)
+
     cap = (m.caption or "").strip()
     if cap:
         await bot.send_chat_action(chat_id=m.chat.id, action="upload_photo")
-        edited = await asyncio.to_thread(process_image_sync, cap, raw)
-        last_photos[uid] = edited
-        await m.answer_photo(BufferedInputFile(edited, filename="edited.png"), caption=cap[:100])
+        edited, warn = await asyncio.to_thread(generate_or_edit_image_sync, cap, raw)
+        store_user_photo(uid, edited)
+        await m.answer_photo(BufferedInputFile(edited, filename="edited.png"), caption=(warn or cap)[:200])
     else:
-        await m.answer("Rasm saqlandi! Tahrirlash uchun `/img oq-qora`, `/img yorqin` yoki `/img 'Matn'` deb yozing.")
+        await m.answer("Rasm saqlandi! Rasm tagiga izoh yozib yuboring (masalan: `Rasmga kobalt moshinasini joylab yasab ber`).")
 
 
 @dp.message()
@@ -675,29 +627,84 @@ async def on_text(m: types.Message):
         if st.get("chat_id") != m.chat.id:
             st["chat_id"] = m.chat.id
             save_json(STATE_FILE, st)
-        loc_reply = handle_task_and_reminder(txt)
-
-    if loc_reply:
-        await reply_safe(m, loc_reply)
-        return
-
-    calc_reply = try_calculate(txt)
-    if calc_reply:
-        await reply_safe(m, calc_reply)
-        return
 
     try:
         await bot.send_chat_action(chat_id=m.chat.id, action="typing")
     except Exception:
         pass
 
-    histories[uid].append(f"Foydalanuvchi: {txt}")
-    ans = await ask_gemini("\n".join(histories[uid]))
-    histories[uid].append(f"Yordamchi: {ans}")
+    hist_str = "\n".join(histories[uid])
+    intent = await detect_intent_with_ai(txt, hist_str, uid in last_photos)
+    act = (intent.action or "chat").strip()
+
+    if act == "add_task":
+        res = add_task(intent.task_text or txt)
+        await reply_safe(m, res)
+        return
+
+    if act == "list_tasks":
+        await reply_safe(m, list_tasks())
+        return
+
+    if act == "done_task":
+        num = int(intent.task_number or 0)
+        if num > 0:
+            await reply_safe(m, remove_or_complete_task(num))
+        else:
+            await reply_safe(m, "Qaysi raqamli vazifa bajarilganini ayting (masalan: `1-vazifa bajarildi`).")
+        return
+
+    if act == "clear_tasks":
+        await reply_safe(m, clear_tasks())
+        return
+
+    if act == "add_reminder":
+        now = now_local()
+        if intent.delay_minutes and intent.delay_minutes > 0:
+            run_dt = now + timedelta(minutes=int(intent.delay_minutes))
+        elif intent.run_at:
+            try:
+                parsed_dt = datetime.strptime(intent.run_at.strip(), "%Y-%m-%d %H:%M")
+                run_dt = parsed_dt.replace(tzinfo=TZ)
+            except Exception:
+                run_dt = now + timedelta(minutes=10)
+        else:
+            run_dt = now + timedelta(minutes=10)
+        res = add_reminder_at(intent.reminder_text or txt, run_dt)
+        await reply_safe(m, res)
+        return
+
+    if act == "list_reminders":
+        await reply_safe(m, list_reminders())
+        return
+
+    if act == "generate_image":
+        prompt = (intent.image_prompt or txt).strip()
+        await bot.send_chat_action(chat_id=m.chat.id, action="upload_photo")
+        img_bytes, warn = await asyncio.to_thread(generate_or_edit_image_sync, prompt, None)
+        store_user_photo(uid, img_bytes)
+        await m.answer_photo(BufferedInputFile(img_bytes, filename="generated.png"), caption=(warn or txt)[:200])
+        return
+
+    if act == "edit_last_image" and uid in last_photos:
+        prompt = (intent.image_prompt or txt).strip()
+        await bot.send_chat_action(chat_id=m.chat.id, action="upload_photo")
+        edited, warn = await asyncio.to_thread(generate_or_edit_image_sync, prompt, last_photos[uid])
+        store_user_photo(uid, edited)
+        await m.answer_photo(BufferedInputFile(edited, filename="edited.png"), caption=(warn or txt)[:200])
+        return
+
+    ans = (intent.reply or "").strip()
+    if not ans:
+        histories[uid].append(f"Foydalanuvchi: {txt}")
+        ans = await ask_gemini("\n".join(histories[uid]))
+        histories[uid].append(f"Yordamchi: {ans}")
+    else:
+        histories[uid].append(f"Foydalanuvchi: {txt}")
+        histories[uid].append(f"Yordamchi: {ans}")
+
     await reply_safe(m, ans)
 
-
-# ==================== FON REJASI ====================
 
 async def scheduler_loop():
     await asyncio.sleep(5)
@@ -715,7 +722,6 @@ async def scheduler_loop():
             async with lock:
                 st = get_state()
                 changed = False
-
                 for r in st["reminders"]:
                     if not r.get("sent") and r.get("run_at", "") <= now_s:
                         r["sent"] = True
@@ -774,10 +780,8 @@ async def scheduler_loop():
                         save_json(PEOPLE_FILE, ps)
                 except Exception:
                     pass
-
         except Exception:
             pass
-
         await asyncio.sleep(20)
 
 
@@ -819,3 +823,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+                        
