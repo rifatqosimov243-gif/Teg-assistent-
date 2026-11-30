@@ -26,7 +26,7 @@ dp = Dispatcher()
 chat_memory: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=12))
 user_photos: dict[int, bytes] = {}
 
-TEXT_MODELS = ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite")
+TEXT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash")
 IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image")
 
 
