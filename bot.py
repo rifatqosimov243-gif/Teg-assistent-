@@ -24,7 +24,8 @@ user_photos: dict[int, bytes] = {}
 
 async def ask_ai(prompt: str, photo: bytes | None = None) -> str:
     contents = [genai_types.Part.from_bytes(data=photo, mime_type="image/jpeg"), prompt] if photo else prompt
-    for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+    last_err = ""
+    for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
         try:
             resp = await asyncio.to_thread(
                 client.models.generate_content,
@@ -36,9 +37,11 @@ async def ask_ai(prompt: str, photo: bytes | None = None) -> str:
             )
             if resp.text:
                 return resp.text.strip()
-        except Exception:
+        except Exception as e:
+            last_err = str(e)
             continue
-    return "Hozir javob berib bo'lmadi."
+    return f"Xato: {last_err[:200]}" if last_err else "Hozir javob berib bo'lmadi."
+    
 
 
 async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> bytes | None:
