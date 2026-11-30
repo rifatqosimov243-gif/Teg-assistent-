@@ -27,7 +27,7 @@ chat_memory: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=12))
 user_photos: dict[int, bytes] = {}
 
 TEXT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash")
-IMAGE_MODELS = ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image", "imagen-3.0-generate-002")
+IMAGE_MODELS = ("gemini-2.5-flash-image", "imagen-4.0-generate-001", "imagen-3.0-generate-002")
 
 
 async def ask_ai(prompt: str, photo: bytes | None = None) -> str:
@@ -53,21 +53,44 @@ async def ask_ai(prompt: str, photo: bytes | None = None) -> str:
 
 
 async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> tuple[bytes | None, str | None]:
-    contents = [genai_types.Part.from_bytes(data=src_photo, mime_type="image/jpeg"), prompt] if src_photo else prompt
-    last_err = ""
+    clean_prompt = prompt.strip()
+    for prefix in (
+        "rasm chiz:",
+        "rasm chiz",
+        "rasm yasab ber:",
+        "rasm yasab ber",
+        "rasm yasa:",
+        "rasm yasa",
+        "/img",
+    ):
+        if clean_prompt.lower().startswith(prefix):
+            clean_prompt = clean_prompt[len(prefix) :].strip(" :.-")
+            break
+    if not clean_prompt:
+        clean_prompt = prompt.strip()
+
+    contents = (
+        [genai_types.Part.from_bytes(data=src_photo, mime_type="image/jpeg"), clean_prompt]
+        if src_photo
+        else clean_prompt
+    )
+    errors: list[str] = []
+
     for model in IMAGE_MODELS:
         try:
             if model.startswith("imagen-"):
+                if src_photo:
+                    continue
                 resp = await asyncio.to_thread(
                     client.models.generate_images,
                     model=model,
-                    prompt=prompt,
+                    prompt=clean_prompt,
                     config=genai_types.GenerateImagesConfig(number_of_images=1),
                 )
                 imgs = getattr(resp, "generated_images", None) or []
                 if imgs and getattr(getattr(imgs[0], "image", None), "image_bytes", None):
                     return bytes(imgs[0].image.image_bytes), None
-                last_err = f"{model}: rasm qaytmadi"
+                errors.append(f"{model}: bo'sh javob")
                 continue
 
             resp = await asyncio.to_thread(
@@ -81,11 +104,12 @@ async def make_ai_photo(prompt: str, src_photo: bytes | None = None) -> tuple[by
                     inline = getattr(part, "inline_data", None)
                     if inline and getattr(inline, "data", None):
                         return bytes(inline.data), None
-            last_err = f"{model}: rasm qaytmadi"
+            errors.append(f"{model}: rasm qaytmadi")
         except Exception as e:
-            last_err = f"{model}: {e}"
+            errors.append(f"{model}: {e}")
             continue
-    return None, f"Rasm xatosi: {last_err[:240]}" if last_err else "Rasm yaratib bo'lmadi."
+
+    return None, " | ".join(errors)[:300] if errors else "Rasm yaratib bo'lmadi."
 
 
 @dp.message(CommandStart())
@@ -129,15 +153,15 @@ async def text_handler(m: types.Message):
         return
 
     low = txt.lower()
-    is_img_req = low.startswith(("/img ", "rasm chiz", "rasm yasab ber", "rasm yasa", "draw ", "generate image"))
+    is_img_req = any(k in low for k in ("rasm chiz", "rasm yas", "rasm yasa", "/img", "draw ", "generate image"))
     if is_img_req:
         await bot.send_chat_action(m.chat.id, "upload_photo")
         out_img, err = await make_ai_photo(txt, None)
         if out_img:
             user_photos[uid] = out_img
             await m.answer_photo(BufferedInputFile(out_img, filename="result.png"))
-            return
-        await m.answer(err or "Rasm yaratib bo'lmadi.")
+        else:
+            await m.answer(f"Rasm chizilmadi: {err or 'noma’lum xato'}")
         return
 
     await bot.send_chat_action(m.chat.id, "typing")
